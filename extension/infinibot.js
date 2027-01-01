@@ -2,12 +2,115 @@
   const DB_NAME = "InfiniBotDB";
   const DB_VERSION = 1;
   const STORE_NAME = "combinations";
+  const SPEED_STORAGE_KEY = "infinibot_speed";
+  const MAX_GENERAL_LOGS = 200;
+  const MAX_DISCOVERY_LOGS = 2000;
+
+  const SPEED_PRESETS = {
+    careful: {
+      label: "0.5x Careful",
+      clickDelayMs: 200,
+      craftMinMs: 400,
+      craftJitterMs: 300,
+      clearDelayMs: 100,
+    },
+    normal: {
+      label: "1x Normal",
+      clickDelayMs: 100,
+      craftMinMs: 200,
+      craftJitterMs: 200,
+      clearDelayMs: 50,
+    },
+    fast: {
+      label: "2x Fast",
+      clickDelayMs: 50,
+      craftMinMs: 100,
+      craftJitterMs: 100,
+      clearDelayMs: 30,
+    },
+    turbo: {
+      label: "4x Turbo",
+      clickDelayMs: 25,
+      craftMinMs: 50,
+      craftJitterMs: 50,
+      clearDelayMs: 20,
+    },
+  };
+
+  function getSpeedConfig(speedKey) {
+    return SPEED_PRESETS[speedKey] || SPEED_PRESETS.normal;
+  }
+
+  function loadSavedSpeed() {
+    try {
+      const saved =
+        typeof localStorage !== "undefined"
+          ? localStorage.getItem(SPEED_STORAGE_KEY)
+          : null;
+      return saved && SPEED_PRESETS[saved] ? saved : "normal";
+    } catch (_err) {
+      return "normal";
+    }
+  }
+
+  function saveSpeed(speedKey) {
+    try {
+      if (typeof localStorage !== "undefined" && SPEED_PRESETS[speedKey]) {
+        localStorage.setItem(SPEED_STORAGE_KEY, speedKey);
+      }
+    } catch (_err) {
+      // Ignore storage errors (private browsing / restricted context)
+    }
+  }
+
+  function makeComboKey(itemA, itemB) {
+    const sorted = [itemA, itemB].sort();
+    const keyA = sorted[0];
+    const keyB = sorted[1];
+    return { id: `${keyA}|||${keyB}`, keyA, keyB };
+  }
+
+  function calcTotalUniqueCombos(itemCount) {
+    if (!Number.isFinite(itemCount) || itemCount <= 0) return 0;
+    return (itemCount * (itemCount + 1)) / 2;
+  }
+
+  function calcUntestedCombos(itemCount, triedCount) {
+    const total = calcTotalUniqueCombos(itemCount);
+    const tried = Number.isFinite(triedCount) && triedCount > 0 ? triedCount : 0;
+    return Math.max(0, total - tried);
+  }
+
+  function extractItemData(el) {
+    const emoji =
+      el.querySelector?.(".item-emoji")?.textContent ||
+      el.dataset?.itemEmoji ||
+      "";
+    let text = el.dataset?.itemText;
+    if (!text) {
+      text = (el.textContent || "")
+        .replace(emoji, "")
+        .replace("First Discovery", "")
+        .trim();
+    }
+    return { emoji, text };
+  }
+
+  function trimLogArea(area, maxEntries) {
+    if (!area || !maxEntries || maxEntries < 1) return;
+    while (area.children && area.children.length > maxEntries) {
+      const last = area.lastElementChild || area.children[area.children.length - 1];
+      if (!last) break;
+      last.remove();
+    }
+  }
 
   let isRunning = false;
   let isHovered = false;
   let currentPhase = "Pausing";
+  let currentSpeed = loadSavedSpeed();
   let ui;
-  const seenItems = new Map(); // Store item text -> { emoji, text }
+  const seenItems = new Map(); // Store item text -> { emoji, text, el }
   let overlay;
   let db;
 
@@ -19,23 +122,26 @@
   let totalDiscoveryCount = 0;
   let sessionDiscoveryCount = 0;
 
-  const modalStyle = document.createElement("style");
-  modalStyle.id = "infinibot-modal-hider";
-  modalStyle.innerHTML = `
-    dialog, dialog::backdrop {
-      opacity: 0 !important;
-      pointer-events: none !important;
-    }
-  `;
+  const modalStyle =
+    typeof document !== "undefined" ? document.createElement("style") : null;
+  if (modalStyle) {
+    modalStyle.id = "infinibot-modal-hider";
+    modalStyle.textContent = `
+      dialog, dialog::backdrop {
+        opacity: 0 !important;
+        pointer-events: none !important;
+      }
+    `;
+  }
 
   function hideGameModals() {
-    if (!document.head.contains(modalStyle)) {
+    if (modalStyle && document.head && !document.head.contains(modalStyle)) {
       document.head.appendChild(modalStyle);
     }
   }
 
   function showGameModals() {
-    if (document.head.contains(modalStyle)) {
+    if (modalStyle && document.head && document.head.contains(modalStyle)) {
       modalStyle.remove();
     }
   }
@@ -183,7 +289,6 @@
       // --- Focus Area (BFS) Logic ---
       while (focusQueue.length > 0) {
         const candidateA = focusQueue[0]; // peek
-        let foundB = false;
 
         for (const candB of sidebarItems) {
           await checkPause();
@@ -195,10 +300,8 @@
             }
           }
         }
-        if (!foundB) {
-          focusQueue.shift(); // Exhausted candidateA
-          ui.updateStats();
-        }
+        focusQueue.shift(); // Exhausted candidateA
+        ui.updateStats();
       }
 
       ui.log(
@@ -209,7 +312,6 @@
       return null;
     } else {
       // --- Systematic Logic ---
-      let foundPair = false;
       for (let i = currentAIndex; i < sidebarItems.length; i++) {
         const candA = sidebarItems[i];
         for (let j = i; j < sidebarItems.length; j++) {
@@ -236,27 +338,29 @@
   }
 
   async function combineItems(itemA, itemB) {
+    const speed = getSpeedConfig(currentSpeed);
+
     if (!itemA.el || !document.body.contains(itemA.el)) {
       itemA.el = await findOrScrollToItem(itemA.text);
     }
-    if (!itemA.el) {
+    if (!itemA.el || !document.body.contains(itemA.el)) {
       ui.log(`Could not find element for ${itemA.text} to click`, "red");
       return;
     }
     await checkPause();
     simulateClick(itemA.el, false);
-    await wait(100);
+    await wait(speed.clickDelayMs);
 
     if (!itemB.el || !document.body.contains(itemB.el)) {
       itemB.el = await findOrScrollToItem(itemB.text);
     }
-    if (!itemB.el) {
+    if (!itemB.el || !document.body.contains(itemB.el)) {
       ui.log(`Could not find element for ${itemB.text} to click`, "red");
       return;
     }
     await checkPause();
     simulateClick(itemB.el, false);
-    await wait(100);
+    await wait(speed.clickDelayMs);
 
     const instances = document.querySelectorAll(".instance");
     if (instances.length >= 2) {
@@ -266,7 +370,8 @@
       await simulateDragAndDrop(el1, el2);
 
       // Wait for craft to process
-      const waitMs = 200 + Math.floor(Math.random() * 200);
+      const waitMs =
+        speed.craftMinMs + Math.floor(Math.random() * speed.craftJitterMs);
       await wait(waitMs);
 
       // Verification
@@ -322,9 +427,10 @@
       document.querySelector(".clear.tool-icon") ||
       document.querySelector('[data-tooltip="Clear Canvas"]');
     if (clearBtn) {
+      const speed = getSpeedConfig(currentSpeed);
       await checkPause();
       simulateClick(clearBtn, false);
-      await wait(50);
+      await wait(speed.clearDelayMs);
       const yesBtn = document.querySelector(".action-btn.action-danger");
       if (yesBtn) {
         simulateClick(yesBtn, false); // no log
@@ -356,17 +462,21 @@
       getSidebarItems();
       itemInfo = seenItems.get(text);
       if (itemInfo && itemInfo.el && document.body.contains(itemInfo.el)) {
-        // clear search
+        // clear search and confirm element stayed attached after re-render
         searchInput.value = "";
         searchInput.dispatchEvent(new Event("input", { bubbles: true }));
         await wait(100);
-        return itemInfo.el;
+        getSidebarItems();
+        itemInfo = seenItems.get(text);
+        if (itemInfo && itemInfo.el && document.body.contains(itemInfo.el)) {
+          return itemInfo.el;
+        }
+      } else {
+        // clear search if not found
+        searchInput.value = "";
+        searchInput.dispatchEvent(new Event("input", { bubbles: true }));
+        await wait(100);
       }
-
-      // clear search if not found
-      searchInput.value = "";
-      searchInput.dispatchEvent(new Event("input", { bubbles: true }));
-      await wait(100);
     }
 
     // Fallback to manual scrolling
@@ -389,21 +499,9 @@
   }
 
   function getSidebarItems() {
-    const items = [];
     document.querySelectorAll(".item").forEach((el) => {
-      const emoji =
-        el.querySelector(".item-emoji")?.textContent ||
-        el.dataset.itemEmoji ||
-        "";
-      let text = el.dataset.itemText;
-      if (!text) {
-        text = el.textContent
-          .replace(emoji, "")
-          .replace("First Discovery", "")
-          .trim();
-      }
+      const { emoji, text } = extractItemData(el);
       if (text) {
-        items.push({ text, emoji, el });
         if (!seenItems.has(text)) {
           seenItems.set(text, { emoji, text, el });
         } else {
@@ -423,20 +521,10 @@
   function checkForNewItems() {
     let newItemsFound = false;
     document.querySelectorAll(".item").forEach((el) => {
-      const emoji =
-        el.querySelector(".item-emoji")?.textContent ||
-        el.dataset.itemEmoji ||
-        "";
-      let text = el.dataset.itemText;
-      if (!text) {
-        text = el.textContent
-          .replace(emoji, "")
-          .replace("First Discovery", "")
-          .trim();
-      }
+      const { emoji, text } = extractItemData(el);
 
       if (text && !seenItems.has(text)) {
-        seenItems.set(text, { emoji, text });
+        seenItems.set(text, { emoji, text, el });
         sessionNewCount++;
         newItemsFound = true;
         ui.logItem(`${emoji} ${text}`);
@@ -553,15 +641,13 @@
 
   function saveCombination(db, itemA, itemB, resultText) {
     // Sort items to enforce A+B = B+A
-    const sorted = [itemA, itemB].sort();
-    const keyA = sorted[0];
-    const keyB = sorted[1];
+    const { id, keyA, keyB } = makeComboKey(itemA, itemB);
 
     return new Promise((resolve, reject) => {
       const transaction = db.transaction([STORE_NAME], "readwrite");
       const store = transaction.objectStore(STORE_NAME);
       const data = {
-        id: `${keyA}|||${keyB}`,
+        id,
         itemA: keyA,
         itemB: keyB,
         result: resultText,
@@ -575,14 +661,12 @@
 
   function getCombination(db, itemA, itemB) {
     // Sort items to enforce A+B = B+A
-    const sorted = [itemA, itemB].sort();
-    const keyA = sorted[0];
-    const keyB = sorted[1];
+    const { id } = makeComboKey(itemA, itemB);
 
     return new Promise((resolve, reject) => {
       const transaction = db.transaction([STORE_NAME], "readonly");
       const store = transaction.objectStore(STORE_NAME);
-      const request = store.get(`${keyA}|||${keyB}`);
+      const request = store.get(id);
       request.onsuccess = (e) => resolve(e.target.result);
       request.onerror = (e) => reject(e.target.error);
     });
@@ -607,16 +691,19 @@
       document.getElementById("infinibot-overlay").remove();
     }
 
-    const style = document.createElement("style");
-    style.innerHTML = `
-      @keyframes infinibot-blink {
-        50% { opacity: 0.3; }
-      }
-      .infinibot-blinking {
-        animation: infinibot-blink 1s infinite;
-      }
-    `;
-    document.head.appendChild(style);
+    if (!document.getElementById("infinibot-styles")) {
+      const style = document.createElement("style");
+      style.id = "infinibot-styles";
+      style.textContent = `
+        @keyframes infinibot-blink {
+          50% { opacity: 0.3; }
+        }
+        .infinibot-blinking {
+          animation: infinibot-blink 1s infinite;
+        }
+      `;
+      document.head.appendChild(style);
+    }
 
     // Create overlay
     overlay = document.createElement("div");
@@ -694,12 +781,52 @@
     });
 
     const title = document.createElement("h3");
-    title.innerText = "InfiniBot 2.0";
+    title.innerText = "InfiniBot";
     title.style.margin = "0";
+
+    const controlsGroup = document.createElement("div");
+    Object.assign(controlsGroup.style, {
+      display: "flex",
+      alignItems: "center",
+      gap: "8px",
+    });
+
+    const speedSelect = document.createElement("select");
+    speedSelect.id = "infinibot-speed-select";
+    speedSelect.title = "Crafting speed";
+    Object.assign(speedSelect.style, {
+      padding: "4px 6px",
+      cursor: "pointer",
+      borderRadius: "4px",
+      border: "1px solid #45475a",
+      background: "#181825",
+      color: "#cdd6f4",
+      fontSize: "12px",
+    });
+    for (const [key, preset] of Object.entries(SPEED_PRESETS)) {
+      const opt = document.createElement("option");
+      opt.value = key;
+      opt.textContent = preset.label;
+      if (key === currentSpeed) {
+        opt.selected = true;
+      }
+      speedSelect.appendChild(opt);
+    }
+    speedSelect.value = currentSpeed;
+    speedSelect.onchange = (e) => {
+      const next = e.target.value;
+      if (SPEED_PRESETS[next]) {
+        currentSpeed = next;
+        saveSpeed(next);
+        if (ui) {
+          ui.log(`Speed set to: ${SPEED_PRESETS[next].label}`);
+        }
+      }
+    };
 
     const btn = document.createElement("button");
     btn.id = "infinibot-play-btn";
-    btn.innerHTML = "🤖 ▶️ Play";
+    btn.textContent = "🤖 ▶️ Play";
     Object.assign(btn.style, {
       padding: "4px 12px",
       cursor: "pointer",
@@ -713,7 +840,7 @@
 
     btn.onclick = () => {
       isRunning = !isRunning;
-      btn.innerHTML = isRunning ? "🤖 ⏸️ Pause" : "🤖 ▶️ Play";
+      btn.textContent = isRunning ? "🤖 ⏸️ Pause" : "🤖 ▶️ Play";
       btn.style.background = isRunning ? "#a6e3a1" : "#313244";
       btn.style.color = isRunning ? "#11111b" : "#cdd6f4";
 
@@ -722,8 +849,11 @@
       updateHoverUI();
     };
 
+    controlsGroup.appendChild(speedSelect);
+    controlsGroup.appendChild(btn);
+
     headerRow.appendChild(title);
-    headerRow.appendChild(btn);
+    headerRow.appendChild(controlsGroup);
 
     // Hover Warning
     const hoverWarning = document.createElement("div");
@@ -736,7 +866,6 @@
       marginBottom: "5px",
       display: "none",
     });
-    container.appendChild(hoverWarning);
 
     // Focus Area Row
     const focusRow = document.createElement("div");
@@ -857,45 +986,51 @@
     logsContainer.appendChild(discLog.wrap);
 
     container.appendChild(headerRow);
+    container.appendChild(hoverWarning);
     container.appendChild(focusRow);
     container.appendChild(statsRow);
     container.appendChild(logsContainer);
 
     document.body.appendChild(container);
 
-    const addLog = (area, msg, color = "#cdd6f4") => {
+    const addLog = (area, msg, color = "#cdd6f4", maxEntries = MAX_GENERAL_LOGS) => {
       const el = document.createElement("div");
       el.innerText = msg;
       el.style.borderBottom = "1px solid #313244";
       el.style.padding = "2px 0";
       el.style.color = color;
       area.prepend(el);
+      trimLogArea(area, maxEntries);
       return el;
     };
+
+    let lastDatalistSize = -1;
 
     const updateStatsUI = async () => {
       if (!db) return;
       const tried = await countCombinations(db);
       const totalItems = seenItems.size;
-      const totalCombos = totalItems * totalItems;
-      const untested = totalCombos - tried;
+      const untested = calcUntestedCombos(totalItems, tried);
       statsRow.innerText = `Combos tried: ${tried} | Untested: ${untested} | Focus Queue: ${focusQueue.length}`;
 
       itemsLog.label.innerText = `🆕 New Items This Session (${sessionNewCount} - Total: ${totalItems})`;
       discLog.label.innerText = `✨ First Discoveries This Session (${sessionDiscoveryCount} - Total: ${totalDiscoveryCount})`;
 
-      // Update datalist
-      const currentVal = focusInput.value;
-      datalist.innerHTML = "";
-      const sortedItems = Array.from(seenItems.values()).sort((a, b) =>
-        a.text.localeCompare(b.text),
-      );
-      for (const item of sortedItems) {
-        const opt = document.createElement("option");
-        opt.value = `${item.emoji} ${item.text}`;
-        datalist.appendChild(opt);
+      // Rebuild datalist only when item count changes
+      if (totalItems !== lastDatalistSize) {
+        lastDatalistSize = totalItems;
+        const currentVal = focusInput.value;
+        datalist.innerHTML = "";
+        const sortedItems = Array.from(seenItems.values()).sort((a, b) =>
+          a.text.localeCompare(b.text),
+        );
+        for (const item of sortedItems) {
+          const opt = document.createElement("option");
+          opt.value = `${item.emoji} ${item.text}`;
+          datalist.appendChild(opt);
+        }
+        focusInput.value = currentVal;
       }
-      focusInput.value = currentVal;
     };
 
     return {
@@ -903,11 +1038,14 @@
         currentPhase = phase;
         updateHoverUI();
       },
-      log: (msg, color) => addLog(generalLog.logArea, msg, color),
-      logItem: (msg) => addLog(itemsLog.logArea, msg),
-      logDiscovery: (msg) => addLog(discLog.logArea, msg),
+      log: (msg, color) => addLog(generalLog.logArea, msg, color, MAX_GENERAL_LOGS),
+      logItem: (msg) =>
+        addLog(itemsLog.logArea, msg, "#cdd6f4", MAX_DISCOVERY_LOGS),
+      logDiscovery: (msg) =>
+        addLog(discLog.logArea, msg, "#cdd6f4", MAX_DISCOVERY_LOGS),
       updateStats: updateStatsUI,
       focusInput,
+      speedSelect,
     };
   }
 
@@ -920,5 +1058,22 @@
     }
   }
 
-  init();
+  if (typeof module !== "undefined" && module.exports) {
+    module.exports = {
+      SPEED_PRESETS,
+      MAX_GENERAL_LOGS,
+      MAX_DISCOVERY_LOGS,
+      getSpeedConfig,
+      loadSavedSpeed,
+      saveSpeed,
+      makeComboKey,
+      calcTotalUniqueCombos,
+      calcUntestedCombos,
+      extractItemData,
+      trimLogArea,
+      setupUI,
+    };
+  } else if (typeof document !== "undefined") {
+    init();
+  }
 })();

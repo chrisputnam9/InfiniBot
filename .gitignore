@@ -1,2 +1,6 @@
-/reference
-/infinibot_extension.zip
+dist/
+infinibot_extension.zip
+*.zip
+__pycache__/
+*.pyc
+.DS_Store
